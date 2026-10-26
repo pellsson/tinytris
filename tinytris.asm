@@ -1,265 +1,190 @@
 ;
+; tinytris - Tetris in 168 bytes (171 with game over)
+;
 ; ## Registers ##
 ;
-; bx = board
-; cl = piece-x
-; si = piece_ptr into board
-; dx = piece
-; di = always zero
+; bx = board top (0xFFFE)
+; cl = piece-x (bits 0-4) | gravity counter (bits 5-7)
+; ch = always zero
+; si = piece row ptr into board
+; dx = piece mask
+; di = zero, collision result after piece_op
+; es = 0xb800
 ;
-; ax, bp = clobber (hehe sometimes at least)
+; ax, bp = clobber
+;
+; ## Entry state (DOS .COM) ##
+;
+; cs=ds=es=ss, sp=di=0xFFFE, ch=0, 80x25 text mode
+;
+; ## Defines (nasm -D...) ##
+;
+; WITH_GAMEOVER     freeze when a piece lands on the top row (+3 bytes)
+; WITH_STRICT       do not trust di from the .COM loader (+2 bytes)
+; WITH_BOOT_SECTOR  512 byte boot sector instead of a .COM (implies WITH_STRICT)
 ;
 bits 16
-%ifndef BOOT_SECTOR
-org 0x100
+%ifdef WITH_BOOT_SECTOR
+%define WITH_STRICT
+org 0x3c00                                      ; 0400:3c00 = 7c00
 %else
-org 0x7c00
+org 0x100
 %endif
 
-%define RANDOM_USE_PIT
-%define SPEED 32
-%define AUTO_FALL
-
-%define SCREEN_WIDTH 80
-%define SCREEN_HEIGHT 25
-%define BOARD_INNER_WIDTH 10
-%define BOARD_WIDTH (BOARD_INNER_WIDTH + 2)
-%define BOARD_HEIGHT SCREEN_HEIGHT
-%define BOARD_BYTES (BOARD_HEIGHT * 2)
-
-%macro init_board 0
-	mov bx, sp
-	mov ax, 0x1003
-	mov cx, BOARD_HEIGHT - 1
-	mov di, sp
-	repne stosw
-	dec cx
-	or word [di], cx
-%endmacro
-
-%macro draw_board 0
-%if 1
+start:
+%ifdef WITH_BOOT_SECTOR
+	jmp 0x0400:.seg         ; seg 0400: board at 4000..402E, clear of the IVT and the code
+.seg:
+	push cs
+	pop ds
+	push cs
+	pop es
+	push cs
+	pop ss
+	mov sp, -2
+	xor cx, cx
+%endif
+	mov bx, sp              ; board: 24 rows at FFFE,0000..002C, floor at 002E
+%ifdef WITH_STRICT
+	mov di, sp              ; rep stosw below needs di = sp
+%endif
+	mov ax, 0x8018          ; walls: bit 15 left, bits 4,3 right; cells 14..5
+	mov cl, 24
+	rep stosw               ; di = sp at entry
+	mov [di], bx            ; floor = 0xFFFE, sorts above a full row (0xFFF8)
 	push 0xb800
 	pop es
-	pusha
-	mov cl, (BOARD_HEIGHT - 1)
-@@next_row:
-	mov dx, 0x1000
-@@next_col
-	test dx, word [bx]
-	mov ah, 0x44
-	jnz @@draw
-	mov ah, 0x77
-@@draw:
-	stosw
-	stosw
-	shr dx, 1
-	jnz @@next_col
-	add di, ((SCREEN_WIDTH * 2) - ((BOARD_WIDTH + 1) * 4))
-	inc bx
-	inc bx
-
-	dec cx
-	jnb @@next_row
-	popa
-%endif
-%endmacro
-
-;
-; ABCD    MIEA    PONM    DHLP
-; EFGH    NJFB    LKJI    BGKO
-; IJKL    OKGC    HGFE    CFJN
-; MNOP    PLHD    DBCA    AEIM
-;
-%macro rotate_piece 0
-	pusha
-	mov si, 0x8888
-	mov bp, 0x0003
-@@next:
-	mov cx, bp
-
-	push dx		; ABCD    ...A
-	and dx, si	; EFGH -> ...E
-	shr dx, cl	; IJKL -> ...I
-	mov ax, dx	; MNOP    ...M
-
-	mov cl, 3
-@@solve:
-	shl dx, 5
-	or ax, dx
-	loopnz @@solve
-
-	shr ax, 0x0C
-	imul cx, bp, 0x04
-	shl ax, cl
-
-	or di, ax ; ax = rotated
-
-	pop dx
-	shr si, 1
-	dec bp
-	jnb @@next
-	mov [bx-12], di ;; popa.dx = di
-	popa
-%endmacro
-
-%macro remove_lines 0
-	push ds
-	pop es
-@@next:
-	cmp word [si], 0x1FFF
-	ja @@done
-	push si
-	jnz @@next_row
-	mov di, si
-	std
-	lodsw ; sub si, 2
-@@more:
-	movsw
-	cmp si, bx
-	jne @@more
-@@next_row:
-	pop si
-	cld
-	lodsw ; si+=2
-	jmp @@next
-@@done:
-	; nothing
-%endmacro
-
-%macro next_piece 0
-%ifdef RANDOM_USE_PIT
-	in al, 0x40
-%else
-	rdtsc
-%endif
-	aam 0x07
-	shl al, 1
+spawn:
+	in al, 0x40             ; PIT counter = random
+	aam 7
 	cbw
-	xchg ax, bp
-	mov dx, word [bp + pieces]
-	mov cl, 4
-	mov si, bx
-%endmacro
-
-; 09 14 - or word [si], dx
-; 23 14 - and word [si], dx
-; 31 14 - xor word [si], dx
-; 85 14 - test word [si], dx
-%macro piece_operation_merge 0
-	mov al, 0x09
-	call piece_operation
-%endmacro
-
-%macro piece_operation_remove 0
-	mov al, 0x31
-	call piece_operation
-%endmacro
-
-%if 1
-start:
-	init_board
-get_next_piece:
-	remove_lines
-	next_piece
-redraw:
-	xor di, di
-	call piece_operation_test
-	pushf
-	jz @@no_collide
-	dec si
-	dec si
-@@no_collide:
-	piece_operation_merge
-	draw_board
-	popf
-	jnz short get_next_piece
-	piece_operation_remove
-%ifdef AUTO_FALL
-	add ch, SPEED
-	jnc short @@no_advance
+	cwd
+	xchg ax, si
+	mov dl, [si+pieces]     ; a byte of the key handler's code (see below)
+%ifndef WITH_GAMEOVER
+	add dl, 0x4E            ; undo the table transform
 %endif
-	lodsw ; move piece down
-
-%ifdef AUTO_FALL
-@@no_advance:
-	;
-	; Read keyboard
-	;
-	;
-	; Non-blocking keyboard:
-	;
+	mov cl, 7
+	mov si, bx
+redraw:
+	mov sp, bx              ; drop whatever the key handler left on the stack
+	xor di, di
+	call piece_toggle       ; piece on
+	pusha
+	mov cl, 25              ; ch is always 0
+.row:
+	mov dx, [bx]
+.col:
+	shl dx, 1               ; CF = next cell, ZF = row done (wall bits give 13 cells)
+	salc                    ; al = CF ? 0xFF : 0, no flags touched
+	cbw                     ; ax = 0xFFFF or 0
+	stosw
+	stosw
+	jnz .col
+	add di, 160 - 13*4
+	inc bx
+	inc bx
+	loop .row
+	popa
+	call piece_toggle       ; piece off
 	mov ah, 1
 	int 0x16
-	jz short redraw  ; (6 bytes total i think)
-%endif
-	;
-	; Read keyboard (blocking)
-	;
-	push redraw ; return address
-
-	push cx ; old X-position
-	push dx ; old rotation
-	mov ax, di
+	jz gravity
+	pusha                   ; try the move live, popa takes it back
+	cbw                     ; ah = 0 (al = ascii of the waiting key)
 	int 0x16
-	sub al, 'j'
-	jz short move_left
-	dec al
-	jz short do_rotate
-	dec al
-	jnz short undo_move
-	dec cx
-	jmp short move_collision_test
-
-do_rotate:
-	rotate_piece
-	dec cx ; negate the inc cx below (instead of jmp)
-move_left:
-	inc cx
-move_collision_test:
-	call piece_operation_test
-	jnz short undo_move
-	pop ax
-	pop ax
-	ret
-undo_move:
-	pop dx
-	pop cx
-	ret
+	aam 3                   ; any key -> 0..2: j rotate, k left, l right
+	cbw
+	dec ax                  ; 0 rotate, +1 left, -1 right
+	jnz .move
+	mov bp, 16              ; not mov bp,bx: once dx is 0 the extra turns bleed bits
+.r:
+	shr dx, 1
+	rcr ax, 13              ; 17-bit rotate: bit p -> (13(p+1)-1) mod 17 = 90 degrees
+	dec bp
+	jnz .r
+	xchg ax, dx             ; ax = 0
+.move:
+	add cx, ax              ; 01 C1
+;
+; ## Piece table ##
+;
+; The 7 piece bytes are the code bytes starting at the C1 above:
+;
+;   01 [C1]        add cx, ax
+;   [15 18 F9]     adc ax, 0xF918  (filler, ax and flags are dead here)
+;   [E8 26 00]     call piece_test (displacement must stay 0x0026)
+;
+;   byte    C1 15 18 F9 E8 26 00
+;   +0x4E   0F 63 66 47 36 74 4E
+;   piece    I  S  O  L  Z  J  T
+;
+; WITH_GAMEOVER puts a js $ before piece_test, which moves the call
+; displacement, so that build uses a plain table instead (+3 bytes).
+;
+%ifndef WITH_GAMEOVER
+pieces equ $ - 1
+	db 0x15, 0x18, 0xF9     ; adc ax, 0xF918
 %endif
+	call piece_test
+	jz gravity              ; accepted: mov sp,bx drops the pusha copy
+	popa                    ; rejected
+gravity:
+	add cl, 32              ; counter lives above the 5 shift bits of cl
+	jnc redraw
+	lodsw                   ; one row down
+	call piece_test
+	jz redraw               ; free: keep falling
+	dec si                  ; blocked: back up one row and land
+	dec si
+%ifdef WITH_GAMEOVER
+	js $                    ; landed on the top row: game over
+%endif
+	call piece_toggle       ; stamp the piece, fall into the line check
 
-piece_operation_test:
-	mov al, 0x23 ; Enter test-mode
-piece_operation:
-	mov byte [piece_mode], al ; Enter test-mode
+remove_lines:
+.next:
+	cmp word [si], byte -8  ; 0xFFF8 = full row, the floor sorts above it
+	ja spawn                ; si = top row of the landed piece, nothing above can be full
+	jnz .next_row
+.more:
+	mov ax, [si-2]          ; full row: pull every row above down one
+	mov [si], ax
+	dec si
+	dec si
+	jns .more               ; only the top row has a negative address
+.next_row:
+	lodsw
+	jmp .next
+
+piece_test:
+	mov al, 0x23            ; and [si], ax
+	db 0x3D                 ; cmp ax, imm16: swallows the next two bytes
+piece_toggle:
+	mov al, 0x31            ; xor [si], ax
+piece_op:
+	mov byte [.mode], al
 	pusha
-@next:
+.nib:
 	mov ax, dx
 	and ax, 0x0f
 	shl ax, cl
-piece_mode:
-	and word [si], ax
+.mode:
+	and word [si], ax       ; opcode patched above
 	or di, ax
 	lodsw
 	shr dx, 4
-	jnz @next
+	jnz .nib
 	or di, di
 	popa
 	ret
 
+%ifdef WITH_GAMEOVER
 pieces:
-	dw 0x2222 ; I
-	dw 0x4460 ; L
-	dw 0x2260 ; J
-	dw 0x06C0 ; S
-	dw 0x0C60 ; Z
-	dw 0x0660 ; O
-	dw 0x04E0 ; T
-
-clobber_mem:
-
-%ifdef BOOT_SECTOR
-times 510-$+$$ db 0xCC
-db 0x55, 0xAA
+	db 0x0F, 0x47, 0x2E, 0x63, 0x36, 0x33, 0x27   ; I L J S Z O T
 %endif
 
+%ifdef WITH_BOOT_SECTOR
+	times 510 - ($ - $$) db 0
+	dw 0xAA55
+%endif
